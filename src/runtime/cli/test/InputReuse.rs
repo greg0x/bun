@@ -445,20 +445,135 @@ pub(crate) const DEFAULT_RECORD_DIR: &[u8] = b"node_modules/.cache/bun-test-reus
 /// The record directory, absolute: `BUN_TEST_INPUT_RECORD_DIR`, else the default under the record
 /// root when `--reuse` is on. `None` when nothing is recorded.
 pub(crate) fn record_dir(ctx: &ContextData, vm: &VirtualMachine) -> Option<Vec<u8>> {
-    if let Some(dir) = bun_core::env_var::BUN_TEST_INPUT_RECORD_DIR.get_not_empty() {
-        return Some(
-            bun_paths::Path::resolve(&[vm.top_level_dir(), dir])
-                .as_bytes()
-                .to_vec(),
-        );
+    if bun_core::env_var::BUN_TEST_INPUT_RECORD_DIR
+        .get_not_empty()
+        .is_none()
+    {
+        ctx.test_options.reuse?;
     }
-    ctx.test_options.reuse?;
+    Some(store_dir(vm))
+}
+
+/// Where the store is, absolute, whether or not this run records: `BUN_TEST_INPUT_RECORD_DIR`,
+/// else the default under the record root.
+fn store_dir(vm: &VirtualMachine) -> Vec<u8> {
+    let resolved = match bun_core::env_var::BUN_TEST_INPUT_RECORD_DIR.get_not_empty() {
+        Some(dir) => bun_paths::Path::resolve(&[vm.top_level_dir(), dir]),
+        None => bun_paths::Path::resolve(&[&recorder::record_root(vm).given, DEFAULT_RECORD_DIR]),
+    };
+    resolved.as_bytes().to_vec()
+}
+
+/// For `--changed`: for each of `files`, whether a record of it names one of the `changed` paths
+/// (absolute) as an input. `None` when there is no store. Nothing is written and nothing is
+/// validated: the store is read as it is.
+///
+/// Every state of a file counts, whatever its fingerprint, outcome and marks: those say whether
+/// an outcome can be replayed, and a path the file loaded or read is a reason to run it either
+/// way. The inputs that are paths are the modules it loaded, the files that answered its
+/// resolutions and its own reads; a look at a directory is named by a changed path in it (`list`)
+/// or below it (`listRecursive`, `tree`, `glob`). What its own writes left is no input.
+/// Environment variables and resolver questions are not paths, so git says nothing of them.
+pub(crate) fn named_by_records<'a>(
+    vm: &VirtualMachine,
+    files: &[Interned],
+    changed: impl Iterator<Item = &'a [u8]>,
+) -> Option<Vec<bool>> {
+    let dir = store_dir(vm);
+    // Loading creates the store's lock file, which a directory that holds no store must not get.
+    if !bun_sys::exists(&dir) {
+        return None;
+    }
+    let store = Store::load(&dir);
+    if store.states.is_empty() {
+        return None;
+    }
     let root = recorder::record_root(vm);
-    Some(
-        bun_paths::Path::resolve(&[&root.given, DEFAULT_RECORD_DIR])
-            .as_bytes()
-            .to_vec(),
-    )
+    let written = |path: &'a [u8]| root.relative(path).unwrap_or(path);
+    // As records write them: the changed paths, their directories, and every directory above.
+    let mut paths: HashMap<&[u8], ()> = HashMap::new();
+    let mut parents: HashMap<&[u8], ()> = HashMap::new();
+    let mut above: HashMap<&[u8], ()> = HashMap::new();
+    for path in changed {
+        let path = written(path);
+        paths.insert(path, ());
+        let mut dir = directory_of(path);
+        if let Some(dir) = dir {
+            parents.insert(dir, ());
+        }
+        while let Some(it) = dir {
+            if above.insert(it, ()).is_some() {
+                break;
+            }
+            dir = directory_of(it);
+        }
+    }
+    let names = |entry: EntryView<'_>| -> bool {
+        match entry {
+            EntryView::Module { path, .. } | EntryView::Answer { path, .. } => {
+                paths.contains_key(path)
+            }
+            EntryView::Read {
+                look, path, extra, ..
+            } => {
+                if extra == bun_jsc::test_own_reads::AFTER_WRITE {
+                    return false;
+                }
+                let directory = without_trailing_separator(path);
+                paths.contains_key(path)
+                    || match Look::from_name(look) {
+                        Some(Look::List) => parents.contains_key(directory),
+                        Some(Look::ListRecursive | Look::Tree | Look::Glob) => {
+                            above.contains_key(directory)
+                        }
+                        _ => false,
+                    }
+            }
+            EntryView::Resolution { .. } | EntryView::Env { .. } => false,
+        }
+    };
+    let by_file = store.by_file();
+    // By entry id: 0 not looked at yet, 1 names no changed path, 2 names one.
+    let mut named = vec![0u8; store.entries.len()];
+    let selected = files
+        .iter()
+        .map(|file| {
+            let Some(states) = by_file.get(written(file.as_bytes())) else {
+                return false;
+            };
+            states.iter().any(|&state| {
+                let [_, modules, answers, reads, _] = &store.states[state].lists;
+                modules.iter().chain(answers).chain(reads).any(|&id| {
+                    let slot = &mut named[id as usize];
+                    if *slot == 0 {
+                        *slot = 1 + u8::from(store.entry(id).is_some_and(&names));
+                    }
+                    *slot == 2
+                })
+            })
+        })
+        .collect();
+    Some(selected)
+}
+
+/// The directory of a path as records write it; `None` for the record root and a file system root.
+fn directory_of(path: &[u8]) -> Option<&[u8]> {
+    match path.iter().rposition(|&c| bun_paths::is_sep(c)) {
+        None => (path != b".").then_some(b"."),
+        Some(0) => (path.len() > 1).then_some(&path[..1]),
+        Some(at) => Some(&path[..at]),
+    }
+}
+
+/// A directory as [`directory_of`] gives it: a record has it as the test file spelled it.
+fn without_trailing_separator(path: &[u8]) -> &[u8] {
+    if path == b"./" {
+        return b".";
+    }
+    match path.split_last() {
+        Some((&last, rest)) if bun_paths::is_sep(last) && !rest.is_empty() => rest,
+        _ => path,
+    }
 }
 
 /// What is done with the files whose record holds: `BUN_TEST_INPUT_REUSE` when set, else `--reuse`

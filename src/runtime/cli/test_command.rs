@@ -3060,6 +3060,10 @@ impl TestCommand {
                     }
                 };
                 changed_module_graph_files = result.module_graph_files;
+                let mut by_records = Vec::new();
+                if result.by_records > 0 {
+                    let _ = write!(by_records, ", {} for a recorded input", result.by_records);
+                }
                 if result.test_files.is_empty() && result.changed_count == 0 {
                     pretty_error!("<r><d>--changed:<r> no changed files, nothing to run\n");
                     pass_with_no_tests_from_filter = true;
@@ -3072,12 +3076,13 @@ impl TestCommand {
                     pass_with_no_tests_from_filter = true;
                 } else if !run_compiled::is_second_process() {
                     pretty_error!(
-                        "<r><d>--changed:<r> {} changed file{}, running {}/{} test file{}\n",
+                        "<r><d>--changed:<r> {} changed file{}, running {}/{} test file{}{}\n",
                         result.changed_count,
                         if result.changed_count == 1 { "" } else { "s" },
                         result.test_files.len(),
                         result.total_tests,
-                        if result.total_tests == 1 { "" } else { "s" }
+                        if result.total_tests == 1 { "" } else { "s" },
+                        bstr::BStr::new(&by_records)
                     );
                 }
                 Output::flush();

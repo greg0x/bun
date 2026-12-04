@@ -7,6 +7,8 @@
 //!    graph (transitive imports) without linking or emitting code.
 //! 3. Starting from each changed file that appears in the graph, walk the
 //!    reverse import edges to find every test entry point that can reach it.
+//! 4. Where `bun test --reuse` left a store, add every test file one of whose
+//!    records names a changed path as an input (`input_reuse::named_by_records`).
 //!
 //! Only those test entry points are returned.
 
@@ -48,6 +50,9 @@ pub(crate) struct Result<'a> {
     /// files that would not otherwise be loaded when a subset of tests runs.
     /// Owned by the caller; each element is individually allocated.
     pub(crate) module_graph_files: Vec<Box<[u8]>>,
+    /// How many of `test_files` are there only because a record of `bun test --reuse` names a
+    /// changed path as one of their inputs.
+    pub(crate) by_records: usize,
 }
 
 /// Filter `test_files` in place to only the entries whose module graph
@@ -62,6 +67,10 @@ pub(crate) fn filter<'a>(
 ) -> core::result::Result<Result<'a>, crate::Error> {
     let top_level_dir: &[u8] = bun_resolver::fs::FileSystem::get().top_level_dir();
 
+    // Paths git names that are gone (deleted or renamed): no module of the scan, but a record can
+    // name one.
+    let mut deleted = StringSet::new();
+
     // If this process was restarted by the --watch file watcher, it
     // recorded exactly which files changed in this env var before
     // exec()ing. Use that as the changed-file set instead of re-querying
@@ -73,7 +82,7 @@ pub(crate) fn filter<'a>(
     let changed_files = if let Some(trigger_set) = consume_watch_trigger() {
         trigger_set
     } else {
-        match get_changed_files(top_level_dir, changed_since) {
+        match get_changed_files(top_level_dir, changed_since, &mut deleted) {
             Ok(set) => set,
             Err(GitError::GitNotFound) => {
                 Output::err_generic(
@@ -95,18 +104,38 @@ pub(crate) fn filter<'a>(
             changed_count: changed_files.count(),
             total_tests: 0,
             module_graph_files: Vec::new(),
+            by_records: 0,
         });
     }
 
-    // With a clean working tree and no --watch, nothing can be affected and
-    // there is no watcher to seed, so skip the module-graph scan entirely.
+    // Where `bun test --reuse` left records, a test file whose record names a changed path runs
+    // too: what it read with `node:fs` or loaded with a computed `import()` is in no static import.
+    let by_records = if changed_files.count() + deleted.count() > 0 {
+        let changed = changed_files.keys().iter().chain(deleted.keys());
+        super::input_reuse::named_by_records(vm, test_files, changed.map(|path| &**path))
+    } else {
+        None
+    };
+    // Without records a path that is gone is not counted, as before there were any.
+    let changed_count = changed_files.count() + by_records.as_ref().map_or(0, |_| deleted.count());
+
+    // Without a changed file that exists and without --watch, the scan selects nothing and there
+    // is no watcher to seed, so skip it: only the records select.
     if changed_files.count() == 0 && ctx.debug.hot_reload != HotReload::Watch {
         let total = test_files.len();
+        let mut write: usize = 0;
+        for i in 0..total {
+            if by_records.as_ref().is_some_and(|named| named[i]) {
+                test_files[write] = test_files[i];
+                write += 1;
+            }
+        }
         return Ok(Result {
-            test_files: &mut test_files[0..0],
-            changed_count: 0,
+            test_files: &mut test_files[0..write],
+            changed_count,
             total_tests: total,
             module_graph_files: Vec::new(),
+            by_records: write,
         });
     }
 
@@ -170,9 +199,10 @@ pub(crate) fn filter<'a>(
             let total = test_files.len();
             return Ok(Result {
                 test_files,
-                changed_count: changed_files.count(),
+                changed_count,
                 total_tests: total,
                 module_graph_files: Vec::new(),
+                by_records: 0,
             });
         }
     };
@@ -269,14 +299,19 @@ pub(crate) fn filter<'a>(
     // affected, or (b) the test file itself is in the changed set (covers
     // test files that failed to enter the graph for any reason).
     let mut write: usize = 0;
+    let mut only_by_records: usize = 0;
     // reshaped for borrowck — capture len before re-borrowing test_files
     let total = test_files.len();
     debug_assert_eq!(test_files.len(), slot_to_source.len());
     for i in 0..total {
         let tf = test_files[i];
         let maybe_source = slot_to_source[i];
-        let keep = changed_files.contains(tf.as_bytes())
+        let mut keep = changed_files.contains(tf.as_bytes())
             || maybe_source.is_some_and(|src| affected.is_set(src as usize));
+        if !keep && by_records.as_ref().is_some_and(|named| named[i]) {
+            keep = true;
+            only_by_records += 1;
+        }
 
         if keep {
             test_files[write] = tf;
@@ -292,9 +327,10 @@ pub(crate) fn filter<'a>(
 
     Ok(Result {
         test_files: &mut test_files[0..write],
-        changed_count: changed_files.count(),
+        changed_count,
         total_tests: total,
         module_graph_files: graph_files,
+        by_records: only_by_records,
     })
 }
 
@@ -404,11 +440,12 @@ pub(crate) enum GitError {
 /// With `since == ""` this is the union of unstaged, staged, and
 /// untracked files. With a ref, it is `git diff --name-only <since>`
 /// unioned with untracked files (a brand-new file is "changed since"
-/// any prior commit). Paths that do not exist on disk (deletions) are
-/// skipped since they cannot appear in the module graph.
+/// any prior commit). Paths that do not exist on disk (deletions) go to
+/// `deleted` since they cannot appear in the module graph.
 fn get_changed_files(
     top_level_dir: &[u8],
     since: &[u8],
+    deleted: &mut StringSet,
 ) -> core::result::Result<StringSet, GitError> {
     let Some(git_path) = &which(env_var::PATH.get().unwrap_or(b""), top_level_dir, b"git") else {
         return Err(GitError::GitNotFound);
@@ -443,24 +480,28 @@ fn get_changed_files(
         match run_git(
             git_path,
             top_level_dir,
-            &[b"diff", b"--name-only", b"HEAD", b"--"],
+            &[b"diff", b"--name-only", b"--no-renames", b"HEAD", b"--"],
         ) {
             GitResult::SpawnFailed => return Err(GitError::GitFailed),
-            GitResult::Ok { stdout } => append_paths(&mut set, &git_root, &stdout),
+            GitResult::Ok { stdout } => append_paths(&mut set, deleted, &git_root, &stdout),
             GitResult::ExitError { .. } => {
-                match run_git(git_path, top_level_dir, &[b"diff", b"--name-only", b"--"]) {
+                match run_git(
+                    git_path,
+                    top_level_dir,
+                    &[b"diff", b"--name-only", b"--no-renames", b"--"],
+                ) {
                     GitResult::SpawnFailed => return Err(GitError::GitFailed),
-                    GitResult::Ok { stdout } => append_paths(&mut set, &git_root, &stdout),
+                    GitResult::Ok { stdout } => append_paths(&mut set, deleted, &git_root, &stdout),
                     GitResult::ExitError { .. } => {}
                 }
 
                 match run_git(
                     git_path,
                     top_level_dir,
-                    &[b"diff", b"--name-only", b"--cached", b"--"],
+                    &[b"diff", b"--name-only", b"--no-renames", b"--cached", b"--"],
                 ) {
                     GitResult::SpawnFailed => return Err(GitError::GitFailed),
-                    GitResult::Ok { stdout } => append_paths(&mut set, &git_root, &stdout),
+                    GitResult::Ok { stdout } => append_paths(&mut set, deleted, &git_root, &stdout),
                     GitResult::ExitError { .. } => {}
                 }
             }
@@ -469,7 +510,7 @@ fn get_changed_files(
         match run_git(
             git_path,
             top_level_dir,
-            &[b"diff", b"--name-only", since, b"--"],
+            &[b"diff", b"--name-only", b"--no-renames", since, b"--"],
         ) {
             GitResult::SpawnFailed => return Err(GitError::GitFailed),
             GitResult::ExitError { stderr } => {
@@ -486,7 +527,7 @@ fn get_changed_files(
                 }
                 return Err(GitError::GitFailed);
             }
-            GitResult::Ok { stdout } => append_paths(&mut set, &git_root, &stdout),
+            GitResult::Ok { stdout } => append_paths(&mut set, deleted, &git_root, &stdout),
         }
     }
 
@@ -507,7 +548,7 @@ fn get_changed_files(
         ],
     ) {
         GitResult::SpawnFailed => return Err(GitError::GitFailed),
-        GitResult::Ok { stdout } => append_paths(&mut set, &git_root, &stdout),
+        GitResult::Ok { stdout } => append_paths(&mut set, deleted, &git_root, &stdout),
         GitResult::ExitError { .. } => {}
     }
 
@@ -575,16 +616,18 @@ fn run_git(git_path: &[u8], cwd: &[u8], args: &[&[u8]]) -> GitResult {
 }
 
 /// Parse newline-delimited repo-relative paths from git output, join each
-/// with the repository root, and insert existing files into `set`.
-fn append_paths(set: &mut StringSet, git_root: &[u8], stdout: &[u8]) {
+/// with the repository root, and insert existing files into `set` and the
+/// others into `deleted`.
+fn append_paths(set: &mut StringSet, deleted: &mut StringSet, git_root: &[u8], stdout: &[u8]) {
     for line in strings::tokenize_any(stdout, b"\r\n") {
         let rel = strings::trim(line, b" \t");
         if rel.is_empty() {
             continue;
         }
         let abs = bun_paths::Path::resolve(&[git_root, rel]);
-        // Skip deletions; the bundler can only parse files that exist.
+        // The bundler can only parse files that exist.
         if !sys::exists_z(&abs) {
+            let _ = deleted.insert(&abs); // OOM-only Result
             continue;
         }
         let _ = set.insert(&abs); // OOM-only Result

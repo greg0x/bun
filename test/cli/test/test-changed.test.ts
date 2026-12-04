@@ -11,7 +11,7 @@ import {
   tmpdirSync,
   untilEveryThreadIs,
 } from "harness";
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
 // Each case spawns a full `bun test` process; give the concurrent group
@@ -485,6 +485,194 @@ test("hot", () => {
 // makes this test's stderr-stream sync points racy there. The 15 cases
 // above fully cover the --changed filtering logic on Windows; this case
 // only verifies composition with --watch.
+// https://github.com/oven-sh/bun/issues/49342: what a test file reads at run time is in no static
+// import. Where `bun test --reuse` left records, `--changed` selects by them too.
+describe.concurrent("bun test --changed with the records of --reuse", () => {
+  const reads = (file: string, expected: string) =>
+    `import { test, expect } from "bun:test";\nimport { readFileSync } from "node:fs";\nimport { join } from "node:path";\n` +
+    `test("reads", () => expect(readFileSync(join(import.meta.dir, ${JSON.stringify(file)}), "utf8")).toBe(${JSON.stringify(expected)}));\n`;
+  const fixture = {
+    "package.json": JSON.stringify({ name: "changed-records", type: "module" }),
+    // The store is under node_modules/.cache.
+    ".gitignore": "node_modules\n",
+    "data.txt": "hello\n",
+    "reader.test.ts": reads("data.txt", "hello\n"),
+    "other.test.ts": `import { test, expect } from "bun:test";\ntest("other", () => expect(1).toBe(1));\n`,
+  };
+  const names = ["reader.test.ts", "other.test.ts"];
+
+  /** A passing `bun test --reuse` run, which leaves the records, and then the commit. */
+  async function recordAndCommit(cwd: string, args: string[] = []) {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--reuse", ...args],
+      cwd,
+      env: gitEnv,
+      stdout: "ignore",
+      stderr: "pipe",
+      stdin: "ignore",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain(" 0 fail");
+    expect(exitCode).toBe(0);
+    initRepo(cwd);
+  }
+
+  test("a file read with node:fs selects the test file that read it", async () => {
+    using dir = tempDir("test-changed-records-read", fixture);
+    await recordAndCommit(String(dir));
+    writeFileSync(join(String(dir), "data.txt"), "goodbye\n");
+
+    const { stderr, exitCode } = await runTestChanged(String(dir));
+    expect(stderr).toContain("--changed: 1 changed file, running 1/2 test files, 1 for a recorded input\n");
+    expect(ranFiles(stderr, names)).toEqual(["reader.test.ts"]);
+    expect(stderr).toContain(" 1 fail");
+    expect(exitCode).toBe(1);
+  });
+
+  test("without a store the output is what it was, and none is made", async () => {
+    using dir = tempDir("test-changed-records-none", fixture);
+    initRepo(String(dir));
+    writeFileSync(join(String(dir), "data.txt"), "goodbye\n");
+
+    const { stderr, exitCode } = await runTestChanged(String(dir));
+    expect(stderr).toContain("--changed: 1 changed file, but no test files are affected\n");
+    expect(ranFiles(stderr, names)).toEqual([]);
+    expect(existsSync(join(String(dir), "node_modules"))).toBe(false);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a deleted or renamed input selects the test file that read it", async () => {
+    using dir = tempDir("test-changed-records-deleted", fixture);
+    await recordAndCommit(String(dir));
+    rmSync(join(String(dir), "data.txt"));
+
+    const deleted = await runTestChanged(String(dir));
+    expect(deleted.stderr).toContain("--changed: 1 changed file, running 1/2 test files, 1 for a recorded input\n");
+    expect(ranFiles(deleted.stderr, names)).toEqual(["reader.test.ts"]);
+    expect(deleted.exitCode).toBe(1);
+
+    git(String(dir), "checkout", "--", "data.txt");
+    git(String(dir), "mv", "data.txt", "moved.txt");
+    const renamed = await runTestChanged(String(dir));
+    expect(renamed.stderr).toContain("--changed: 2 changed files, running 1/2 test files, 1 for a recorded input\n");
+    expect(ranFiles(renamed.stderr, names)).toEqual(["reader.test.ts"]);
+    expect(renamed.exitCode).toBe(1);
+  });
+
+  test("a deleted file that no record names selects nothing", async () => {
+    using dir = tempDir("test-changed-records-deleted-unread", { ...fixture, "notes.txt": "notes\n" });
+    await recordAndCommit(String(dir));
+    rmSync(join(String(dir), "notes.txt"));
+
+    const { stderr, exitCode } = await runTestChanged(String(dir));
+    expect(stderr).toContain("--changed: 1 changed file, but no test files are affected\n");
+    expect(ranFiles(stderr, names)).toEqual([]);
+    expect(exitCode).toBe(0);
+  });
+
+  test("a file that a shared module reads selects every test file that loads the module", async () => {
+    const loads = (name: string) =>
+      `import { test, expect } from "bun:test";\nimport { data } from "./shared";\ntest(${JSON.stringify(name)}, () => expect(data).toBe("hello\\n"));\n`;
+    using dir = tempDir("test-changed-records-shared", {
+      "package.json": fixture["package.json"],
+      ".gitignore": fixture[".gitignore"],
+      "data.txt": "hello\n",
+      "shared.ts": `import { readFileSync } from "node:fs";\nimport { join } from "node:path";\nexport const data = readFileSync(join(import.meta.dir, "data.txt"), "utf8");\n`,
+      "first.test.ts": loads("first"),
+      "second.test.ts": loads("second"),
+      "other.test.ts": fixture["other.test.ts"],
+    });
+    await recordAndCommit(String(dir));
+    writeFileSync(join(String(dir), "data.txt"), "goodbye\n");
+
+    const { stderr, exitCode } = await runTestChanged(String(dir));
+    expect(stderr).toContain("--changed: 1 changed file, running 2/3 test files, 2 for a recorded input\n");
+    expect(ranFiles(stderr, ["first.test.ts", "second.test.ts", "other.test.ts"])).toEqual([
+      "first.test.ts",
+      "second.test.ts",
+    ]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("a test file without a record is selected by its static imports only", async () => {
+    using dir = tempDir("test-changed-records-partial", {
+      ...fixture,
+      "late.txt": "late\n",
+      "dep.ts": `export const dep = 1;\n`,
+      "late.test.ts": `import "./dep";\n` + reads("late.txt", "late\n"),
+    });
+    await recordAndCommit(String(dir), ["reader.test.ts", "other.test.ts"]);
+    const all = [...names, "late.test.ts"];
+
+    writeFileSync(join(String(dir), "late.txt"), "later\n");
+    const read = await runTestChanged(String(dir));
+    expect(read.stderr).toContain("--changed: 1 changed file, but no test files are affected\n");
+    expect(ranFiles(read.stderr, all)).toEqual([]);
+    expect(read.exitCode).toBe(0);
+
+    appendFileSync(join(String(dir), "dep.ts"), "// touched\n");
+    const imported = await runTestChanged(String(dir));
+    expect(imported.stderr).toContain("--changed: 2 changed files, running 1/3 test files\n");
+    expect(ranFiles(imported.stderr, all)).toEqual(["late.test.ts"]);
+    expect(imported.exitCode).toBe(1);
+  });
+
+  test("a new file in a directory selects the test file that listed the directory", async () => {
+    using dir = tempDir("test-changed-records-list", {
+      ...fixture,
+      "cases/one.txt": "1\n",
+      "lister.test.ts": `import { test, expect } from "bun:test";\nimport { readdirSync } from "node:fs";\nimport { join } from "node:path";\ntest("lists", () => expect(readdirSync(join(import.meta.dir, "cases"))).toEqual(["one.txt"]));\n`,
+    });
+    await recordAndCommit(String(dir));
+    writeFileSync(join(String(dir), "cases", "two.txt"), "2\n");
+
+    const { stderr, exitCode } = await runTestChanged(String(dir));
+    expect(stderr).toContain("--changed: 1 changed file, running 1/3 test files, 1 for a recorded input\n");
+    expect(ranFiles(stderr, [...names, "lister.test.ts"])).toEqual(["lister.test.ts"]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("a module loaded by a computed import() selects the test file that loaded it", async () => {
+    using dir = tempDir("test-changed-records-import", {
+      ...fixture,
+      "plugins/one.ts": `export default 1;\n`,
+      "loader.test.ts": `import { test, expect } from "bun:test";\nconst name = ["one"];\ntest("loads", async () => expect((await import("./plugins/" + name[0] + ".ts")).default).toBe(1));\n`,
+    });
+    await recordAndCommit(String(dir));
+    writeFileSync(join(String(dir), "plugins", "one.ts"), `export default 2;\n`);
+
+    const { stderr, exitCode } = await runTestChanged(String(dir));
+    expect(stderr).toContain("--changed: 1 changed file, running 1/3 test files, 1 for a recorded input\n");
+    expect(ranFiles(stderr, [...names, "loader.test.ts"])).toEqual(["loader.test.ts"]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("with --reuse, the selected files whose record holds are not run", async () => {
+    using dir = tempDir("test-changed-records-reuse", {
+      ...fixture,
+      "reader.test.ts": `import { test, expect } from "bun:test";\nimport { readFileSync } from "node:fs";\nimport { join } from "node:path";\ntest("reads", () => expect(readFileSync(join(import.meta.dir, "data.txt"), "utf8")).toEndWith("\\n"));\n`,
+    });
+    await recordAndCommit(String(dir));
+    writeFileSync(join(String(dir), "data.txt"), "goodbye\n");
+
+    // The record of reader.test.ts has other bytes for data.txt: selected, and it runs.
+    const first = await runTestChanged(String(dir), ["--reuse"]);
+    expect(first.stderr).toContain("--changed: 1 changed file, running 1/2 test files, 1 for a recorded input\n");
+    expect(first.stderr).toContain("(pass) reads");
+    expect(first.stderr).not.toContain("reused");
+    expect(first.exitCode).toBe(0);
+
+    // data.txt still differs from HEAD, so the file is selected again; its new record holds.
+    const second = await runTestChanged(String(dir), ["--reuse"]);
+    expect(second.stderr).toContain("--changed: 1 changed file, running 1/2 test files, 1 for a recorded input\n");
+    expect(second.stderr).not.toContain("(pass) reads");
+    expect(second.stderr).toContain("reader.test.ts: reused, 1 pass");
+    expect(second.stderr).toContain(" 1 file reused, not run");
+    expect(second.stderr).not.toContain("other.test.ts");
+    expect(second.exitCode).toBe(0);
+  });
+});
+
 describe.skipIf(isWindows)("bun test --changed --watch", () => {
   test("restarts and reruns only affected tests when a dependency changes", async () => {
     using dir = tempDir("test-changed-watch", {

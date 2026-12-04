@@ -105,6 +105,27 @@ While reads are recorded, `process.env` is a `Proxy` of the object it is otherwi
 BUN_TEST_INPUT_SAMPLE_KEY=$GITHUB_SHA bun test --reuse=sample=10
 ```
 
+## With `--changed`
+
+`bun test --changed` selects the test files whose static imports reach a file that git reports as changed. A file that a test reads with `node:fs`, or a module it loads with a computed `import()`, is in no static import. Where a store exists, `--changed` also selects a test file when one of its records names a changed path:
+
+- a module the file loaded, or a file that answered one of its resolutions;
+- a path its own code read, also one that is now deleted or renamed;
+- a directory its own code listed or scanned with `Bun.Glob`, when the changed path is in it. For a recursive listing, a copied tree and a glob, also when it is below it.
+
+```txt
+--changed: 1 changed file, running 1/2 test files, 1 for a recorded input
+```
+
+- `--changed` only reads the store. It does not record, and it does not need `--isolate`. Without a store, it selects as it did before.
+- A test file without a record is selected by its static imports only.
+- Every record of the file counts, also one of a failed run, of another Bun version, or of a file that always runs. A path the file read is a reason to run it in each case.
+- Environment variables and resolver questions are not paths, so git says nothing about them and they select nothing.
+- A record is of the file's last recorded run. If the test has since started to read another file, a change to that file selects nothing until the test is recorded again.
+- With a store, a deleted or renamed path counts in the number of changed files.
+
+`--changed --reuse` selects first. Of the selected files, the ones whose record holds are not run.
+
 ## Environment variables
 
 These variables work with or without `--reuse`. `BUN_TEST_INPUT_RECORD_DIR` and `BUN_TEST_INPUT_REUSE` override the store directory and the mode that `--reuse` and `bunfig.toml` set.
